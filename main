@@ -1,0 +1,316 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>                                         
+#include <TinyGPSPlus.h>
+#include <SoftwareSerial.h>
+
+
+LiquidCrystal_I2C lcd(0x27, 16, 4);          
+int LCD_loop_counter;
+int LCD_heading_buffer, LCD_pitch_buffer, LCD_roll_buffer;
+
+int pinVCC = 8;   //  5v output for the pot
+int potPin = A0;  //  Pot input pin 
+int potValue;
+
+int lastHour = -1;
+int lastMinute = -1;
+int lastSecond = -1;
+
+static const int RXPin = 12, TXPin = 11;
+static const uint32_t GPSBaud = 9600;
+
+TinyGPSPlus gps;
+SoftwareSerial ss(RXPin, TXPin);
+
+
+//******************** WIRING ********************
+// GPS : Vcc : +3.3
+//       GND : GND
+//       RX  : Pin 11
+//       TX  : Pin 12
+
+// LCD : Vcc : +5
+//       GND : GND
+//       SDA  : SDA
+//       SCL  : SCL
+
+// POT : +5v : Pin 8
+//       GND : GND
+//       Input  : Pin A0
+
+
+
+// ****************** USAGE ********************
+// Use the pot to set the anchor radius.
+// If you need to reset the anchor, turn the pot to 0. 
+// Can be used as odometer if the pot is set to 99. 
+
+
+
+// ****************** VARIABLES ********************
+int sats = 0;
+float lat = 0;
+float lng = 0;
+int cog = 0;
+float sog = 0;
+
+double lastSOG = -1;
+double lastCOG = -1;
+double lastLat = 1000.0; 
+double lastLng = 1000.0;
+
+bool positionInitialeFixee = false;
+double lat0 = 0.0;
+double lng0 = 0.0;
+double lastDistance = -1.0;
+int lastBearing = -1;
+
+unsigned long previousMillis = 0;
+const long interval = 1000;
+
+void setup()
+{
+  Serial.begin(115200);                                 
+  Wire.begin();                                         
+  pinMode(SDA, INPUT);
+  pinMode(SCL, INPUT);
+  digitalWrite(SDA, LOW);
+  digitalWrite(SCL, LOW);
+  Wire.setClock(400000);
+  lcd.init();
+  lcd.clear();         
+  lcd.backlight();
+
+
+
+  lcd.clear();  
+  lcd.setCursor(3,0);   
+  lcd.print(F("GPS HEATING..."));
+  
+
+  ss.begin(GPSBaud);
+
+  pinMode(pinVCC, OUTPUT);
+  digitalWrite(pinVCC, HIGH);
+}
+
+
+void loop()
+{
+
+  fetchGPSSensor();
+  smartDelay(1000);
+
+}
+
+
+
+void fetchGPSSensor()
+{
+  if (gps.time.isValid() && gps.date.isValid()) 
+  {
+    int heure   = gps.time.hour();
+    int minute  = gps.time.minute();
+    int seconde = gps.time.second();
+
+    int jour    = gps.date.day();
+    int mois    = gps.date.month();
+    int annee   = gps.date.year();
+
+    // --- Carribean UTC - 6 ---
+    heure -= 4;
+    if (heure < 0) {
+      heure += 24; 
+      jour--;
+
+      if (jour <= 0) {
+        mois--;
+        if (mois <= 0) {
+          mois = 12;
+          annee--;
+        }
+
+        int joursDansMois;
+        if (mois == 1 || mois == 3 || mois == 5 || mois == 7 || mois == 8 || mois == 10 || mois == 12) {
+          joursDansMois = 31;
+        } else if (mois == 4 || mois == 6 || mois == 9 || mois == 11) {
+          joursDansMois = 30;
+        } else {
+          bool bissextile = (annee % 4 == 0 && (annee % 100 != 0 || annee % 400 == 0));
+          joursDansMois = bissextile ? 29 : 28;
+        }
+        jour = joursDansMois;
+      }
+    }
+
+    // --- Avoiding LCD blink ---
+    if (heure != lastHour || minute != lastMinute || seconde != lastSecond) {
+
+      lcd.setCursor(0, 0);
+      if (heure < 10)   lcd.print("0");
+      lcd.print(heure);
+      lcd.print(":");
+      if (minute < 10)  lcd.print("0");
+      lcd.print(minute);
+      lcd.print(":");
+      if (seconde < 10) lcd.print("0");
+      lcd.print(seconde);
+      lcd.print(" ");
+      lcd.print(" ");
+
+      lcd.setCursor(9, 0);
+      if (jour < 10) lcd.print("0");
+      lcd.print(jour);
+      lcd.print("/");
+      if (mois < 10) lcd.print("0");
+      lcd.print(mois);
+      lcd.print("/");
+      lcd.print(annee);
+
+
+      lastHour   = heure;
+      lastMinute = minute;
+      lastSecond = seconde;
+    }
+  } 
+
+  if (gps.course.isValid() && gps.speed.isValid()) 
+  {
+    double sog = gps.speed.knots();   
+    int cog = (int)round(gps.course.deg()); 
+
+
+    if (fabs(sog - lastSOG) > 0.01 || cog != lastCOG) {
+      lcd.setCursor(0, 1);   
+
+      // --- SOG ---
+      lcd.print("SOG:");
+      if (sog < 10.0) 
+      {
+        lcd.print(" ");
+        lcd.print(sog, 2);  
+      }
+      else 
+      {
+        lcd.print(sog, 2); 
+      }
+      lcd.print("kt "); 
+
+      // --- COG ---
+      lcd.print("COG:");
+      if (cog < 10) lcd.print("  ");    
+      else if (cog < 100) lcd.print(" "); 
+      lcd.print(cog);
+      lcd.print((char)223); // °
+
+      lastSOG = sog;
+      lastCOG = cog;
+    }
+  }
+
+  if (gps.location.isValid()) 
+  {
+    double lat = gps.location.lat();
+    double lng = gps.location.lng();
+
+    if (fabs(lat - lastLat) > 0.000001 || fabs(lng - lastLng) > 0.000001) {
+      lcd.setCursor(0, 2); 
+
+      lcd.print(lat, 6); 
+      lcd.print(" ");
+
+      lcd.print(lng, 6); 
+
+      lastLat = lat;
+      lastLng = lng;
+    }
+  }
+
+ if (gps.location.isValid()) 
+ {
+    double lat = gps.location.lat();
+    double lng = gps.location.lng();
+
+    // Startup fix position
+    if (!positionInitialeFixee) {
+      lat0 = lat;
+      lng0 = lng;
+      positionInitialeFixee = true;
+    }
+
+
+    double distance = gps.distanceBetween(lat0, lng0, lat, lng); 
+    int bearing = (int)round(gps.courseTo(lat, lng, lat0, lng0)); 
+
+
+    if (fabs(distance - lastDistance) >= 1.0 || bearing != lastBearing) 
+    {
+      lcd.setCursor(0, 3); 
+
+      lcd.print("Dt:");
+      if (distance < 1000.0) {
+        lcd.print(distance, 0);
+        lcd.print("m ");
+      } else {
+        int km = (int)round(distance / 1000.0);
+        lcd.print(km);
+        lcd.print("k ");
+      }
+
+      lcd.print("Bg:");
+      if (bearing < 10) lcd.print("  ");    
+      else if (bearing < 100) lcd.print(" "); 
+      lcd.print(bearing);
+      lcd.print((char)223); 
+      lcd.print("  R:");      
+
+
+      lastDistance = distance;
+      lastBearing = bearing;
+    }
+  }
+
+  potValue = analogRead(potPin)/10;
+
+  // If the pot is near zero, we zero the value and reset the initial position (like for an anchor reset)
+  if(potValue < 10)
+  {
+    potValue = 0;
+     lcd.setCursor(17, 3);
+     lcd.print("RES");
+
+      if (gps.location.isValid()) {
+         double lat = gps.location.lat();
+        double lng = gps.location.lng();
+
+      lat0 = lat;
+      lng0 = lng;
+    }
+  }
+  else 
+  {
+    if(potValue >= 100)
+    {
+      potValue = 99;
+    }
+    
+    lcd.setCursor(17, 3);
+    lcd.print(potValue);
+    lcd.print(" ");
+  }
+}
+
+
+static void smartDelay(unsigned long ms)
+{
+  unsigned long start = millis();
+  do 
+  {
+    while (ss.available())
+      gps.encode(ss.read());
+  } while (millis() - start < ms);
+}
+
+
+
+
